@@ -17,13 +17,54 @@ The default run shows an honest engine (A+), a relay that omits stream usage (B)
 
 ## Run a benchmark
 
-Install `inferdiff` with `python -m pip install 'inferdiff>=0.1.1'` or put a local checkout’s `src` directory on `PYTHONPATH`. Copy [targets.example.toml](targets.example.toml) to `targets.toml`, keep the targets you want to test, and adjust each URL and model ID. An explicit model ID keeps discovery from changing the comparison. A target with `api_key_env` reads that variable from the environment. A target without it runs anonymously, even when `OPENAI_API_KEY` is set. Base URLs accept ports and route prefixes and must omit user info, query strings, and fragments.
+Install `inferdiff` with `python -m pip install 'inferdiff>=0.1.1'` or put a local checkout’s `src` directory on `PYTHONPATH`. Copy [targets.example.toml](targets.example.toml) to `targets.toml`, keep the targets you want to test, and adjust each URL and model ID. An explicit model ID keeps discovery from changing the comparison. A target with `api_key_env` reads that variable from the environment. A target without it runs anonymously. Base URLs accept ports and route prefixes and must omit user info, query strings, and fragments.
 
 ```sh
 python bench.py --config targets.toml --profile full --repeats 3 --max-workers 4 --timeout 60 --output-dir results
 ```
 
-`quick` runs C1, C4, C5, C6, and C7. `full` runs C1–C8. `relay` omits C3. Repeats run sequentially on each target and the worker limit controls how many targets run in parallel. The timeout is the `inferdiff` socket timeout per probe request. A completed report has exit status `0`, including when it records breaches. Configuration and report generation errors have exit status `2`.
+For OpenAI targets, `quick` runs C1, C4, C5, C6, and C7. `full` runs C1–C8. `relay` omits C3. Repeats run sequentially on each target and the worker limit controls how many targets run in parallel. The timeout is the `inferdiff` socket timeout per probe request. A completed report has exit status `0` by default, including when it records breaches. Configuration and report generation errors have exit status `2`.
+
+### Native Anthropic and Gemini targets
+
+Set `protocol` to `"anthropic"` for Messages (C9) or `"gemini"` for Gemini SSE (C10). Each native target runs its own check on every repeat. The default `"openai"` runs the selected profile. With inferdiff 0.1.1, native targets appear as `SKIP` with reason `unsupported_protocol`.
+
+A `.json` config uses a top-level `targets` list with the same fields as TOML.
+
+```json
+{
+  "targets": [
+    {
+      "name": "Anthropic relay",
+      "protocol": "anthropic",
+      "base_url": "https://anthropic.example.invalid/v1",
+      "model": "anthropic-model-id",
+      "api_key_env": "BENCH_ANTHROPIC_KEY"
+    },
+    {
+      "name": "Gemini relay",
+      "protocol": "gemini",
+      "base_url": "https://gemini.example.invalid/v1beta",
+      "model": "gemini-model-id",
+      "api_key_env": "BENCH_GEMINI_KEY"
+    }
+  ]
+}
+```
+
+### Compare runs
+
+Pass the previous run's `results.json` to `--previous`. For scheduled jobs, add `--fail-on-regression` to exit `2` after publishing reports if a previously A+ target drops in grade or records a new P0 breach. The comparison alone leaves the normal exit status in effect.
+
+```sh
+python bench.py --config targets.toml --profile full --repeats 3 \
+  --previous last-week/results.json --fail-on-regression --output-dir results
+
+python bench.py --demo --output-dir baseline
+python bench.py --demo --previous baseline/results.json --output-dir results
+```
+
+The comparison uses sanitized provider identifiers. Keep target names, profiles, and worker settings consistent across runs. A matched target gets a grade trend, a signed effective TTFT change rounded to the nearest millisecond when both runs have timings, and its new and resolved P0/P1 check IDs. `regressions_count` and the HTML **Regressions** filter include every grade drop or new P0, even on targets that previously scored below A+. New targets appear as `NEW`. A matched target skipped because its protocol is unavailable has no comparable change.
 
 ## Scoring
 
@@ -43,10 +84,10 @@ Ranking sorts by P0 count ascending, grade descending, P1 count ascending, and m
 
 - `results.json` contains the strict JSON ledger, checked outcomes, and request timing samples. Target endpoint metadata contains only hostnames.
 - `leaderboard.en.md` and `leaderboard.zh.md` contain paste-ready tables, breach highlights, and reproduction commands. Demo reports show how to rerun `bench.py --demo` with the same settings. Configured runs show shell-quoted `uvx inferdiff doctor` commands. Use the `inferdiff` version recorded in the ledger, or use `python -m inferdiff doctor` with the matching checkout for a development version.
-- `scorecard.svg` contains the C1–C8 matrix and median TTFT bars as a scalable, standalone image.
-- `leaderboard.html` is self-contained. Sort by grade, pass rate, or median effective TTFT, and use the All, Honest A+, or Breached chips to narrow the view. Choose EN or 中文 and copy the current view as a Markdown table.
+- `scorecard.svg` contains the check matrix and median TTFT bars as a scalable, standalone image. It includes C9 and C10 when corresponding native targets are configured.
+- `leaderboard.html` is self-contained. Sort by grade, pass rate, or median effective TTFT, and use the All, Honest A+, or Breached chips to narrow the view. A historical comparison adds a Regressions chip and a trend column, which also appears in the English and Chinese Markdown tables.
 
-Reports publish check IDs, outcomes, and measurements. With the explicit `--allow-inline-keys` override, a target can use a literal `api_key`. Its reproduction command uses a local environment variable, usually `$INFERDIFF_BENCH_API_KEY`. The Markdown and HTML commands use POSIX shell quoting and include the configured endpoint route.
+Reports publish check IDs, outcomes, measurements, and sanitized target metadata. Before running a reproduction command from Markdown or HTML, set `INFERDIFF_BENCH_BASE_URL` locally to the target's complete endpoint. These commands use POSIX shell quoting. With the explicit `--allow-inline-keys` override, a target can use a literal `api_key`. Its reproduction command references a local environment variable, usually `INFERDIFF_BENCH_API_KEY`.
 
 ## Test
 

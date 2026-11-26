@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 
 CHECK_IDS = tuple(f"C{number}" for number in range(1, 9))
-GRADES = ("A+", "A", "B", "C", "D", "E", "F")
+GRADES = ("A+", "A", "B", "C", "D", "E", "F", "SKIP")
 STATUS_LABELS = {
     "pass": "Pass",
     "p0": "P0 breach",
@@ -32,6 +32,7 @@ GRADE_COLORS = {
     "good": ("#14372e", "#7be7b8"),
     "warn": ("#3b2c16", "#ffd081"),
     "fail": ("#442333", "#ff9cab"),
+    "skip": ("#26354b", "#c3d0e3"),
 }
 ISSUE_FIELDS = (
     ("p0", "p0_count"),
@@ -88,6 +89,8 @@ def write_reports(ledger: dict, output_dir: Path) -> None:
 def _grade_tone(grade: str) -> str:
     if grade in {"A+", "A"}:
         return "good"
+    if grade == "SKIP":
+        return "skip"
     return "fail" if grade == "F" else "warn"
 
 
@@ -99,8 +102,14 @@ def _percent(value: float | None) -> str:
     return "—" if value is None else f"{value:.1%}"
 
 
+def _check_ids(row: dict) -> tuple[str, ...]:
+    if row.get("protocol", "openai") == "openai":
+        return CHECK_IDS
+    return tuple(row["checks"])
+
+
 def _pass_rate(row: dict) -> float | None:
-    selected = len(CHECK_IDS) - row["not_run_count"]
+    selected = len(_check_ids(row)) - row["not_run_count"]
     return row["pass_count"] / selected if selected else None
 
 
@@ -125,10 +134,12 @@ def _demo_command(ledger: dict) -> str:
 
 def _issues(row: dict) -> list[tuple[str, str, dict]]:
     issues = []
-    for check_id in CHECK_IDS:
+    for check_id in _check_ids(row):
         check = row["checks"].get(check_id, {})
         status = check.get("status")
-        if status in {"p0", "p1", "p2", "error"}:
+        if status in {"p0", "p1", "p2", "error"} or (
+            status == "skip" and row.get("reason") == "unsupported_protocol"
+        ):
             issues.append((check_id, status, check))
     return issues
 
@@ -150,9 +161,23 @@ def _version_note(version: str, *, chinese: bool, html: bool = False) -> str:
     return f"Recorded version {recorded}. To pin that release, replace {source} with {pinned}."
 
 
-def _markdown_row(row: dict) -> str:
+def _trend(delta: dict) -> tuple[str, str]:
+    state = "REGRESSED" if delta.get("regressed") else delta["grade_delta"].split(":", 1)[0]
+    ttft = delta.get("ttft_delta_ms")
+    return state, "" if ttft is None else f" · {ttft:+d} ms"
+
+
+def _markdown_header(*, chinese: bool, historical: bool) -> tuple[str, str]:
+    header = _MD_HEADER_ZH if chinese else _MD_HEADER_EN
+    if historical:
+        heading = "变化" if chinese else "Trend"
+        return f"{header} {heading} |", f"{_MD_SEPARATOR} --- |"
+    return header, _MD_SEPARATOR
+
+
+def _markdown_row(row: dict, *, historical: bool = False) -> str:
     grade = row["grade"]
-    grade_icons = {"good": "🟢", "warn": "🟡", "fail": "🔴"}
+    grade_icons = {"good": "🟢", "warn": "🟡", "fail": "🔴", "skip": "⚪"}
     badge = f"{grade_icons[_grade_tone(grade)]} **{_md(grade)}**"
     p0_count = row["p0_breach_count"]
     p0 = f"🔴 **P0 ×{p0_count}**" if p0_count else "0"
@@ -163,6 +188,8 @@ def _markdown_row(row: dict) -> str:
         _milliseconds(row["median_ttft_ms"]), _milliseconds(row["p95_total_ms"]),
         _percent(row["flake_rate"]), _md(breached),
     ]
+    if historical:
+        cells.append(_md("".join(_trend(row["delta"]))) if row.get("delta") else "—")
     return "| " + " | ".join(map(str, cells)) + " |"
 
 
@@ -186,23 +213,23 @@ def _markdown(ledger: dict, *, chinese: bool) -> str:
         command_help = "Run the matching doctor command. Supply credentials through the local environment when a key placeholder appears."
         no_command = "The reproduction command is unavailable for this target."
 
+    historical = "regressions_count" in ledger
     lines = [
         f"# {title}", "",
         metadata.format(date=_md(ledger["date"]), version=_md(ledger["inferdiff_version"]),
                         profile=_md(ledger["profile"]), repeats=ledger["repeats"]),
         "", ranking, "",
-        _MD_HEADER_ZH if chinese else _MD_HEADER_EN,
-        _MD_SEPARATOR,
+        *_markdown_header(chinese=chinese, historical=historical),
     ]
     highlights = []
     for row in ledger["results"]:
-        lines.append(_markdown_row(row))
+        lines.append(_markdown_row(row, historical=historical))
         highlights.extend((row, *issue) for issue in _issues(row))
 
     lines.extend(["", f"## {issue_title}", ""])
-    severity = {"p0": 0, "p1": 1, "p2": 2, "error": 3}
+    severity = {"p0": 0, "p1": 1, "p2": 2, "error": 3, "skip": 4}
     localized_status = (
-        {"p0": "P0 违约", "p1": "P1 警告", "p2": "P2 提示", "error": "错误"}
+        {"p0": "P0 违约", "p1": "P1 警告", "p2": "P2 提示", "error": "错误", "skip": "跳过"}
         if chinese else STATUS_LABELS
     )
     highlights.sort(key=lambda item: (severity[item[2]], item[0]["rank"], item[1]))
@@ -210,7 +237,8 @@ def _markdown(ledger: dict, *, chinese: bool) -> str:
         messages = check.get("details_zh") if chinese else None
         detail = " ".join(" ".join(messages or check.get("details", [])).split())
         suffix = f" · {_md(_shorten(detail, 180))}" if detail else ""
-        lines.append(f"- **{_md(row['name'])}** · {check_id} · {localized_status[status]}{suffix}")
+        reason = " · `unsupported_protocol`" if status == "skip" else ""
+        lines.append(f"- **{_md(row['name'])}** · {check_id} · {localized_status[status]}{reason}{suffix}")
     if not highlights:
         lines.append(no_issues)
 
@@ -286,8 +314,11 @@ def _svg(ledger: dict) -> str:
     date = str(ledger["date"])[:10]
     metadata = f"inferdiff {ledger['inferdiff_version']} · {ledger['profile']} profile · {ledger['repeats']} repeat(s)"
     grade_x = 433
-    bar_x, bar_width = 942, 235
-    check_x = {check: 549 + 45 * index for index, check in enumerate(CHECK_IDS)}
+    active_checks = {check_id for row in rows for check_id in _check_ids(row)}
+    ordered_checks = sorted(active_checks or CHECK_IDS, key=lambda item: int(item[1:]))
+    check_x = {check: 549 + 45 * index for index, check in enumerate(ordered_checks)}
+    bar_x = max(942, max(check_x.values()) + 56)
+    bar_width = 1177 - bar_x
     header = [
         f'<text x="{x}" y="{header_y}" class="column"{anchor}>{label}</text>'
         for x, anchor, label in (
@@ -302,7 +333,7 @@ def _svg(ledger: dict) -> str:
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description">',
         '<title id="title">LLM Contract Honesty Leaderboard</title>',
         '<desc id="description">Ranked engines and relays with honesty grades, '
-        'C1 through C8 check outcomes, and median time to first token.</desc>',
+        'protocol check outcomes, and median time to first token.</desc>',
         """<defs>
   <clipPath id="target-label"><rect x="124" y="204" width="259" height="100%"/></clipPath>
   <style>
@@ -423,6 +454,12 @@ tbody th, tbody td { border-top: 1px solid var(--line); }
 .grade.good { background: #14372e; color: #7be7b8; }
 .grade.warn { background: #3b2c16; color: #ffd081; }
 .grade.fail { background: #442333; color: #ff9cab; }
+.grade.skip, .trend.unchanged { background: #26354b; color: #c3d0e3; }
+.trend { display: inline-block; border-radius: 99px; padding: 3px 9px; font-size: 11px; font-weight: 800; }
+.trend.regressed { background: #442333; color: #ff9cab; }
+.trend.improved { background: #14372e; color: #7be7b8; }
+.trend.new { background: #203352; color: #b4ceff; }
+.trend-latency { color: var(--muted); font-size: 12px; }
 .hot { color: #ff9cab; font-weight: 750; }
 .warning { color: #ffd081; font-weight: 750; }
 th[aria-sort="ascending"] button::after { content: " ↑"; color: var(--accent); }
@@ -476,7 +513,8 @@ function update() {
   for (const entry of ordered) {
     const row = entry.row;
     const matchesFilter = filter === "all" || (filter === "honest" && row.dataset.grade === "A+")
-      || (filter === "breached" && row.dataset.breached === "true");
+      || (filter === "breached" && row.dataset.breached === "true")
+      || (filter === "regressions" && row.dataset.regressed === "true");
     const matchesStatus = !status.value || row.dataset.status.split(" ").includes(status.value);
     const visible = matchesFilter && (!grade.value || row.dataset.grade === grade.value) && matchesStatus
       && row.textContent.toLocaleLowerCase().includes(needle);
@@ -551,7 +589,21 @@ def _html_cell(text: object, value: object = None, *, classes: str = "") -> str:
     return f'<td data-value="{sortable}"{css_class}>{text}</td>'
 
 
-def _html_row(row: dict) -> str:
+def _html_trend(delta: dict) -> str:
+    state, latency = _trend(delta)
+    description = [delta["grade_delta"]]
+    for key, label in (("new_breaches", "New checks"), ("resolved_breaches", "Resolved checks"),
+                       ("new_p0_breaches", "New P0 breaches")):
+        if delta.get(key):
+            description.append(f"{label}: {', '.join(delta[key])}")
+    title = escape(" · ".join(description))
+    css_class = escape(state.lower())
+    timing = f'<span class="trend-latency">{latency}</span>' if latency else ""
+    return (f'<td title="{title}"><span class="trend {css_class}">{escape(state)}</span>'
+            f'{timing}</td>')
+
+
+def _html_row(row: dict, *, historical: bool = False) -> str:
     grade = row["grade"]
     rank = row["rank"]
     issues = _issues(row)
@@ -568,13 +620,16 @@ def _html_row(row: dict) -> str:
     else:
         expand = "—"
     name, model, hostname = (escape(row[key]) for key in ("name", "model", "hostname"))
+    sublabel = f"{model} · {hostname}"
+    protocol = row.get("protocol", "openai")
+    if protocol != "openai":
+        sublabel += f" · {escape(protocol.title())}"
     p0_count = row["p0_breach_count"]
     p1_count = row["p1_warn_count"]
     pass_rate = _pass_rate(row)
     cells = [
         _html_cell(rank, rank),
-        _html_cell(f"<strong>{name}</strong><small>{model} · {hostname}</small>",
-                   row["name"], classes="target"),
+        _html_cell(f"<strong>{name}</strong><small>{sublabel}</small>", row["name"], classes="target"),
         _html_cell(f'<span class="grade {_grade_tone(grade)}">{escape(grade)}</span>', GRADES.index(grade)),
         _html_cell(p0_count, p0_count, classes="hot" if p0_count else ""),
         _html_cell(p1_count, p1_count, classes="warning" if p1_count else ""),
@@ -584,26 +639,34 @@ def _html_row(row: dict) -> str:
         _html_cell(_milliseconds(row["median_ttft_ms"]), row["median_ttft_ms"]),
         _html_cell(_milliseconds(row["p95_total_ms"]), row["p95_total_ms"]),
         _html_cell(_percent(row["flake_rate"]), row["flake_rate"]),
-        f"<td>{expand}</td>",
     ]
+    regression_attr = ""
+    if historical:
+        delta = row.get("delta", {})
+        cells.append(_html_trend(delta) if delta else "<td>—</td>")
+        regression_attr = f' data-regressed="{"true" if delta.get("regressed") else "false"}"'
+    cells.append(f"<td>{expand}</td>")
     detail_items = []
     for check_id, kind, check in issues:
         counts = ", ".join(f'{STATUS_LABELS[issue]} ×{check[key]}' for issue, key in DETAIL_FIELDS
                            if check.get(key))
         details = check.get("details", [])
         evidence = f'<ul>{"".join(f"<li>{escape(detail)}</li>" for detail in details)}</ul>' if details else ""
-        detail_items.append(f"<li><strong>{check_id}</strong> · {counts or STATUS_LABELS[kind]}{evidence}</li>")
+        reason = " · <code>unsupported_protocol</code>" if kind == "skip" else ""
+        detail_items.append(f"<li><strong>{check_id}</strong> · {counts or STATUS_LABELS[kind]}{reason}{evidence}</li>")
     contents = f'<ul>{"".join(detail_items)}</ul>' if detail_items else ""
     return (
         f'<tr class="result" data-grade="{escape(grade)}" data-status="{status}" '
-        f'data-breached="{"true" if breached else "false"}" '
-        f'data-markdown="{escape(_markdown_row(row))}">{"".join(cells)}</tr>\n'
+        f'data-breached="{"true" if breached else "false"}"{regression_attr} '
+        f'data-markdown="{escape(_markdown_row(row, historical=historical))}">{"".join(cells)}</tr>\n'
         f'<tr class="detail-row" id="{detail_id}" hidden><td colspan="{len(cells)}">{contents}</td></tr>'
     )
 
 
 def _html(ledger: dict) -> str:
     rows = ledger["results"]
+    historical = "regressions_count" in ledger
+    has_unsupported = any(row.get("reason") == "unsupported_protocol" for row in rows)
     metadata = (
         f"{escape(ledger['date'])} UTC · inferdiff {escape(ledger['inferdiff_version'])} · "
         f"{escape(ledger['profile'])} profile · {ledger['repeats']} repeat(s)"
@@ -617,8 +680,17 @@ def _html(ledger: dict) -> str:
     for index, (label, kind) in enumerate(headings):
         sort = ' aria-sort="ascending"' if index == 0 else ""
         headers.append(f'<th scope="col"{sort}><button type="button" data-sort="{kind}">{label}</button></th>')
-    grade_options = "".join(f"<option>{escape(grade)}</option>" for grade in GRADES)
-    results = "\n".join(map(_html_row, rows))
+    grade_choices = GRADES if has_unsupported else GRADES[:-1]
+    grade_options = "".join(f"<option>{escape(grade)}</option>" for grade in grade_choices)
+    skip_option = '<option value="skip">Skip</option>' if has_unsupported else ""
+    trend_heading = '<th scope="col">Trend</th>' if historical else ""
+    regression_chip = (
+        '<button type="button" data-filter="regressions" aria-pressed="false">Regressions</button>'
+        if historical else ""
+    )
+    md_header_en, md_separator = _markdown_header(chinese=False, historical=historical)
+    md_header_zh, _ = _markdown_header(chinese=True, historical=historical)
+    results = "\n".join(_html_row(row, historical=historical) for row in rows)
     commands = "\n".join(
         f"<details><summary>{escape(row['name'])}</summary>"
         f"<pre><code>{escape(row['doctor_command'])}</code></pre></details>"
@@ -658,7 +730,7 @@ def _html(ledger: dict) -> str:
       <select id="status">
         <option value="">All statuses</option><option value="clean">Clear</option>
         <option value="p0">P0 breach</option><option value="p1">P1 warning</option>
-        <option value="p2">P2 advisory</option><option value="error">Error</option>
+        <option value="p2">P2 advisory</option><option value="error">Error</option>{skip_option}
       </select>
     </label>
   </div>
@@ -667,12 +739,13 @@ def _html(ledger: dict) -> str:
       <button type="button" data-filter="all" aria-pressed="true">All</button>
       <button type="button" data-filter="honest" aria-pressed="false">Honest A+</button>
       <button type="button" data-filter="breached" aria-pressed="false" title="P0 breaches or P1 warnings">Breached</button>
+      {regression_chip}
     </div>
     <div class="copy-tools">
       <label class="control">Markdown language
-        <select id="markdown-language" data-separator="{escape(_MD_SEPARATOR)}">
-          <option value="en" data-heading="{escape(_MD_HEADER_EN)}">English</option>
-          <option value="zh" data-heading="{escape(_MD_HEADER_ZH)}" lang="zh">中文</option>
+        <select id="markdown-language" data-separator="{escape(md_separator)}">
+          <option value="en" data-heading="{escape(md_header_en)}">English</option>
+          <option value="zh" data-heading="{escape(md_header_zh)}" lang="zh">中文</option>
         </select>
       </label>
       <button type="button" id="copy-markdown">Copy Markdown Table</button>
@@ -682,7 +755,7 @@ def _html(ledger: dict) -> str:
   <textarea id="markdown-text" aria-label="Markdown table" rows="5" readonly hidden></textarea>
   <div class="table-scroll" role="region" aria-label="Benchmark results" tabindex="0">
     <table id="leaderboard" aria-label="Ranked targets" aria-describedby="ranking">
-      <thead><tr>{"".join(headers)}<th scope="col">Check details</th></tr></thead>
+      <thead><tr>{"".join(headers)}{trend_heading}<th scope="col">Check details</th></tr></thead>
       <tbody>{results}</tbody>
     </table>
     <p id="empty"{empty}>No matching targets.</p>

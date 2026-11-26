@@ -142,6 +142,49 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+class NativeMockHandler(OpenAIMockHandler):
+    def do_POST(self):
+        path = urlsplit(self.path)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append({
+            "route": self.path,
+            "headers": {key.lower(): value for key, value in self.headers.items()},
+            "body": body,
+        })
+        if path.path.endswith("/v1/messages"):
+            events = [
+                ("message_start", {"message": {"model": "native-model", "usage": {"input_tokens": 3}}}),
+                ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "1, 2,"}}),
+                ("content_block_stop", {"index": 0}),
+                ("message_delta", {"delta": {"stop_reason": "max_tokens"},
+                                   "usage": {"output_tokens": body["max_tokens"]}}),
+                ("message_stop", {}),
+            ]
+        elif path.path.endswith(":streamGenerateContent"):
+            tokens = body["generationConfig"]["maxOutputTokens"]
+            finish = "STOP" if path.path.startswith("/regressed/") else "MAX_TOKENS"
+            events = [
+                (None, {"candidates": [{
+                    "index": 0, "content": {"role": "model", "parts": [{"text": '["北", "🌐",'}]},
+                }]}),
+                (None, {"candidates": [{"index": 0, "finishReason": finish}],
+                        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": tokens,
+                                          "totalTokenCount": 3 + tokens}}),
+            ]
+        else:
+            self.send_json(404, {"error": {"message": "Unsupported mock route"}})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event, payload in events:
+            if event is not None:
+                self.wfile.write(f"event: {event}\n".encode("utf-8"))
+                payload = {"type": event, **payload}
+            self.send_sse(payload)
+
+
 def reject_json_constant(value):
     raise AssertionError(f"Invalid JSON constant: {value}")
 
@@ -369,6 +412,110 @@ class BenchmarkCLI(unittest.TestCase):
         self.assertEqual(row["grade"], "F")
         self.assertEqual(row["breached_check_ids"], ["C1"])
         self.assertAlmostEqual(row["flake_rate"], 0.2)
+
+    def test_json_config_runs_native_probes_or_reports_a_clean_skip(self):
+        from inferdiff.canary import PROBE_CATALOG
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), NativeMockHandler))
+        server.requests = []
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        openai_endpoint = f"http://127.0.0.1:{self.servers['A'].server_port}"
+        self.config = self.config.with_suffix(".json")
+        config = json.dumps({"targets": [
+            {"name": "OpenAI default", "model": "mock-model", "base_url": f"{openai_endpoint}/v1",
+             "api_key_env": ENV_NAME},
+            {"name": "Anthropic", "protocol": "anthropic", "model": "native-model",
+             "base_url": f"{endpoint}/auth-anthropic/v1", "api_key_env": ENV_NAME},
+            {"name": "Gemini", "protocol": "gemini", "model": "native-model",
+             "base_url": f"{endpoint}/regressed/v1beta", "api_key_env": ENV_NAME},
+            {"name": "Anonymous Anthropic", "protocol": "anthropic", "model": "native-model",
+             "base_url": f"{endpoint}/anonymous-anthropic/v1"},
+            {"name": "Anonymous Gemini", "protocol": "gemini", "model": "native-model",
+             "base_url": f"{endpoint}/anonymous-gemini/v1beta"},
+        ]})
+        ambient = "fixture-private-ambient-5c1b3"
+        previous = self.workdir / "previous.json"
+        previous.write_text(json.dumps({"results": [{"name": "Gemini", "grade": "A+"}]}), encoding="utf-8")
+        result = self.run_bench(config, "--previous", str(previous), profile="quick", repeats=1, extra_env={
+            "OPENAI_API_KEY": ambient, "ANTHROPIC_API_KEY": ambient,
+            "GEMINI_API_KEY": ambient, "GOOGLE_API_KEY": ambient,
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ledger, artifacts = self.load_report()
+        self.assert_no_secret(result, artifacts.items(), extra_secrets=(ambient, endpoint, openai_endpoint))
+        rows = {row["name"]: row for row in ledger["results"]}
+        gemini_delta = rows["Gemini"]["delta"]
+        if "C10" in PROBE_CATALOG:
+            self.assertEqual(ledger["regressions_count"], 1)
+            self.assertEqual(gemini_delta["grade_delta"], "REGRESSED: A+ -> F")
+            self.assertEqual(gemini_delta["new_p0_breaches"], ["C10"])
+        else:
+            self.assertEqual(ledger["regressions_count"], 0)
+            self.assertFalse(gemini_delta["regressed"])
+        self.assertEqual(rows["OpenAI default"]["protocol"], "openai")
+        self.assertEqual(rows["OpenAI default"]["grade"], "A+")
+        self.assertEqual(set(rows["OpenAI default"]["checks"]), CHECK_IDS)
+        requests = {request["route"].split("/")[1]: request for request in server.requests}
+        scenarios = (
+            ("Anthropic", "anthropic", "C9", "auth-anthropic", "x-api-key", API_KEY, True),
+            ("Gemini", "gemini", "C10", "regressed", "x-goog-api-key", API_KEY, False),
+            ("Anonymous Anthropic", "anthropic", "C9", "anonymous-anthropic", "x-api-key", None, True),
+            ("Anonymous Gemini", "gemini", "C10", "anonymous-gemini", "x-goog-api-key", None, True),
+        )
+        for name, protocol, check_id, route, auth_header, credential, passed in scenarios:
+            with self.subTest(name=name):
+                row = rows[name]
+                self.assertEqual(row["protocol"], protocol)
+                self.assertEqual(list(row["checks"]), [check_id])
+                if check_id not in PROBE_CATALOG:
+                    self.assertEqual((row["grade"], row["status"], row["reason"]),
+                                     ("SKIP", "SKIP", "unsupported_protocol"))
+                    self.assertGreater(row["rank"], rows["OpenAI default"]["rank"])
+                    self.assertEqual(row["checks"][check_id]["status"], "skip")
+                    self.assertEqual(row["runs"][0]["checks"][check_id]["diagnostic"], "unsupported_protocol")
+                    self.assertIsNone(row["median_ttft_ms"])
+                    self.assertNotIn(route, requests)
+                    continue
+
+                self.assertEqual(row["grade"], "A+" if passed else "F")
+                self.assertEqual(row["checks"][check_id]["status"], "pass" if passed else "p0")
+                self.assertEqual(row["breached_check_ids"], [] if passed else [check_id])
+                self.assertTrue(math.isfinite(row["median_ttft_ms"]))
+                request = requests[route]
+                self.assertEqual(request["headers"].get(auth_header), credential)
+                self.assertNotIn("authorization", request["headers"])
+                if protocol == "anthropic":
+                    self.assertEqual(request["route"], f"/{route}/v1/messages")
+                    self.assertTrue(request["headers"]["anthropic-version"])
+                    self.assertTrue(request["body"]["stream"])
+                else:
+                    self.assertEqual(request["route"], f"/{route}/v1beta/models/native-model:streamGenerateContent?alt=sse")
+
+    def test_unsupported_protocol_value_is_rejected(self):
+        unknown = "fixture-private-unknown-protocol"
+        result = self.run_bench(self.target("A") + f'protocol = "{unknown}"\n', repeats=1)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("protocol", result.stderr)
+        self.assert_no_secret(result, extra_secrets=(unknown,))
+
+    def test_missing_native_key_is_only_required_when_the_probe_can_run(self):
+        from inferdiff.canary import PROBE_CATALOG
+
+        key_env = "INFERDIFF_BENCH_UNSET_NATIVE_KEY"
+        native = self.target("Anthropic", server="A", key=key_env) + 'protocol = "anthropic"\n'
+        result = self.run_bench(self.target("A") + "\n" + native, repeats=1, extra_env={key_env: ""})
+        if "C9" in PROBE_CATALOG:
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unset or empty API key", result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            ledger, _ = self.load_report()
+            self.assertEqual([(row["name"], row["grade"]) for row in ledger["results"]],
+                             [("A", "A+"), ("Anthropic", "SKIP")])
 
 
 if __name__ == "__main__":
