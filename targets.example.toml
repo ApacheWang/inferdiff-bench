@@ -1,0 +1,50 @@
+# Copy to targets.toml and keep the [[targets]] blocks you intend to benchmark.
+# Omit model to let inferdiff discover it; set it explicitly for repeatable comparisons.
+# Set any referenced environment variables before running the benchmark.
+
+[[targets]]
+name = "llama-server"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-8b" # Use the llama-server --alias value.
+# api_key_env = "LLAMA_SERVER_API_KEY"
+
+[[targets]]
+name = "Ollama"
+base_url = "http://127.0.0.1:11434/api/chat" # Native NDJSON. Use /v1 to test its OpenAI API.
+model = "qwen3:8b"
+
+[[targets]]
+name = "vLLM"
+base_url = "http://127.0.0.1:8000/v1"
+model = "Qwen/Qwen3-8B" # Use the served model name.
+# api_key_env = "VLLM_API_KEY"
+
+[[targets]]
+name = "SGLang"
+base_url = "http://127.0.0.1:30000/v1"
+model = "Qwen/Qwen3-8B"
+# api_key_env = "SGLANG_API_KEY"
+
+[[targets]]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3-8b"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[targets]]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[[targets]]
+name = "SiliconFlow"
+base_url = "https://api.siliconflow.cn/v1"
+model = "Qwen/Qwen3-8B"
+api_key_env = "SILICONFLOW_API_KEY"
+
+[[targets]]
+name = "Custom relay"
+base_url = "https://relay.example.com/llm/v1"
+model = "served-model-id"
+api_key_env = "CUSTOM_RELAY_API_KEY"
