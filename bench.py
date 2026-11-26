@@ -341,24 +341,38 @@ class SafeArgumentParser(argparse.ArgumentParser):
 
 def main(argv: list[str] | None = None) -> int:
     parser = SafeArgumentParser(prog="bench.py", description=__doc__)
-    parser.add_argument("--config", required=True, type=Path, help="TOML file with [[targets]] tables")
-    parser.add_argument("--profile", choices=("quick", "full", "relay"), default="quick", help="default: quick")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path, help="TOML file with [[targets]] tables")
+    source.add_argument("--demo", action="store_true", help="benchmark four local mock providers without credentials")
+    parser.add_argument("--profile", choices=("quick", "full", "relay"), help="default: quick, or full in demo mode")
     parser.add_argument("--repeats", type=int, choices=range(1, 6), default=1, help="runs per target, default: 1")
     parser.add_argument("--max-workers", type=int, default=4, help="concurrent targets, default: 4")
-    parser.add_argument("--timeout", type=float, default=60.0, help="per-probe socket timeout (seconds), default: 60")
+    parser.add_argument("--timeout", type=float, help="per-probe socket timeout in seconds, default: 60, or 2 in demo mode")
     parser.add_argument("--output-dir", type=Path, default=Path("results"), help="report directory, default: results")
     parser.add_argument("--allow-inline-keys", action="store_true", help="allow literal api_key entries in TOML")
     args = parser.parse_args(argv)
+    profile = args.profile or ("full" if args.demo else "quick")
+    timeout = args.timeout if args.timeout is not None else (2.0 if args.demo else 60.0)
 
     try:
         if args.max_workers < 1:
             raise ConfigError("--max-workers must be a positive integer.")
-        if not math.isfinite(args.timeout) or args.timeout <= 0:
+        if not math.isfinite(timeout) or timeout <= 0:
             raise ConfigError("--timeout must be a positive finite number of seconds.")
-        targets = load_targets(args.config, allow_inline_keys=args.allow_inline_keys)
         from render import write_reports
 
-        ledger = benchmark(targets, args.profile, args.repeats, args.max_workers, args.timeout)
+        if args.demo:
+            from demo import demo_targets
+
+            with demo_targets() as endpoints:
+                targets = [Target(name, url, "127.0.0.1", model, None, None) for name, url, model in endpoints]
+                ledger = benchmark(targets, profile, args.repeats, args.max_workers, timeout)
+            ledger["demo"] = True
+            for row in ledger["results"]:
+                row.pop("doctor_command", None)
+        else:
+            targets = load_targets(args.config, allow_inline_keys=args.allow_inline_keys)
+            ledger = benchmark(targets, profile, args.repeats, args.max_workers, timeout)
         write_reports(ledger, args.output_dir)
     except ConfigError as error:
         print(f"Error: {error}", file=sys.stderr)

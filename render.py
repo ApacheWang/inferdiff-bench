@@ -40,6 +40,15 @@ ISSUE_FIELDS = (
     ("error", "error_count"),
 )
 DETAIL_FIELDS = (*ISSUE_FIELDS, ("pass", "pass_count"), ("skip", "skip_count"), ("not_run", "not_run_count"))
+_MD_HEADER_EN = (
+    "| Rank | Engine / relay | Host | Model | Honesty grade | P0 | P1 | Pass | Pass Rate | Skip | "
+    "Median TTFT (ms) | P95 total (ms) | Flake rate | Breached checks |"
+)
+_MD_HEADER_ZH = (
+    "| 排名 | 引擎 / 中转 | 主机 | 模型 | 诚信等级 | P0 | P1 | 通过 | 通过率 | 跳过 | "
+    "首 Token 中位数 (ms) | 总耗时 P95 (ms) | 波动率 | 违约检查 |"
+)
+_MD_SEPARATOR = "| ---: | --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
 
 
 def write_reports(ledger: dict, output_dir: Path) -> None:
@@ -90,6 +99,11 @@ def _percent(value: float | None) -> str:
     return "—" if value is None else f"{value:.1%}"
 
 
+def _pass_rate(row: dict) -> float | None:
+    selected = len(CHECK_IDS) - row["not_run_count"]
+    return row["pass_count"] / selected if selected else None
+
+
 def _md(value: object) -> str:
     single_line = " ".join(str(value).splitlines())
     safe = escape(single_line, quote=False).replace("|", "&#124;")
@@ -100,6 +114,13 @@ def _fenced_command(command: str) -> list[str]:
     length = max((len(match) for match in re.findall(r"`+", command)), default=0)
     fence = "`" * max(3, length + 1)
     return [f"{fence}sh", command, fence]
+
+
+def _demo_command(ledger: dict) -> str:
+    return (
+        f"python bench.py --demo --profile {ledger['profile']} --repeats {ledger['repeats']} "
+        f"--max-workers {ledger['max_workers']} --timeout {ledger['timeout']}"
+    )
 
 
 def _issues(row: dict) -> list[tuple[str, str, dict]]:
@@ -129,12 +150,27 @@ def _version_note(version: str, *, chinese: bool, html: bool = False) -> str:
     return f"Recorded version {recorded}. To pin that release, replace {source} with {pinned}."
 
 
+def _markdown_row(row: dict) -> str:
+    grade = row["grade"]
+    grade_icons = {"good": "🟢", "warn": "🟡", "fail": "🔴"}
+    badge = f"{grade_icons[_grade_tone(grade)]} **{_md(grade)}**"
+    p0_count = row["p0_breach_count"]
+    p0 = f"🔴 **P0 ×{p0_count}**" if p0_count else "0"
+    breached = ", ".join(row["breached_check_ids"]) or "—"
+    cells = [
+        row["rank"], _md(row["name"]), _md(row["hostname"]), _md(row["model"]), badge,
+        p0, row["p1_warn_count"], row["pass_count"], _percent(_pass_rate(row)), row["skip_count"],
+        _milliseconds(row["median_ttft_ms"]), _milliseconds(row["p95_total_ms"]),
+        _percent(row["flake_rate"]), _md(breached),
+    ]
+    return "| " + " | ".join(map(str, cells)) + " |"
+
+
 def _markdown(ledger: dict, *, chinese: bool) -> str:
     if chinese:
         title = "LLM 接口契约诚信榜"
         metadata = "UTC 测试日期 `{date}` · inferdiff `{version}` · `{profile}` 配置 · 重复 {repeats} 次"
         ranking = "依次按 P0 违约数升序、诚信等级降序、P1 警告数升序和首 Token 延迟中位数升序排名。"
-        columns = "排名 | 引擎 / 中转 | 主机 | 模型 | 诚信等级 | P0 | P1 | 通过 | 跳过 | 首 Token 中位数 (ms) | 总耗时 P95 (ms) | 波动率 | 违约检查"
         issue_title = "重点违约与异常"
         no_issues = "本次测试未检测到违约、警告或错误。"
         commands_title = "复现命令"
@@ -144,7 +180,6 @@ def _markdown(ledger: dict, *, chinese: bool) -> str:
         title = "LLM Contract Honesty Leaderboard"
         metadata = "UTC run `{date}` · inferdiff `{version}` · `{profile}` profile · {repeats} repeat(s)"
         ranking = "Ranked by fewer P0 breaches, higher honesty grade, fewer P1 warnings, then lower median time to first token (TTFT)."
-        columns = "Rank | Engine / relay | Host | Model | Honesty grade | P0 | P1 | Pass | Skip | Median TTFT (ms) | P95 total (ms) | Flake rate | Breached checks"
         issue_title = "Top breach and error highlights"
         no_issues = "This run recorded no breaches, warnings, or errors."
         commands_title = "Reproduce with inferdiff"
@@ -156,24 +191,12 @@ def _markdown(ledger: dict, *, chinese: bool) -> str:
         metadata.format(date=_md(ledger["date"]), version=_md(ledger["inferdiff_version"]),
                         profile=_md(ledger["profile"]), repeats=ledger["repeats"]),
         "", ranking, "",
-        f"| {columns} |",
-        "| ---: | --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        _MD_HEADER_ZH if chinese else _MD_HEADER_EN,
+        _MD_SEPARATOR,
     ]
-    grade_icons = {"good": "🟢", "warn": "🟡", "fail": "🔴"}
     highlights = []
     for row in ledger["results"]:
-        grade = row["grade"]
-        badge = f"{grade_icons[_grade_tone(grade)]} **{_md(grade)}**"
-        p0_count = row["p0_breach_count"]
-        p0 = f"🔴 **P0 ×{p0_count}**" if p0_count else "0"
-        breached = ", ".join(row["breached_check_ids"]) or "—"
-        cells = [
-            row["rank"], _md(row["name"]), _md(row["hostname"]), _md(row["model"]), badge,
-            p0, row["p1_warn_count"], row["pass_count"], row["skip_count"],
-            _milliseconds(row["median_ttft_ms"]), _milliseconds(row["p95_total_ms"]),
-            _percent(row["flake_rate"]), _md(breached),
-        ]
-        lines.append("| " + " | ".join(map(str, cells)) + " |")
+        lines.append(_markdown_row(row))
         highlights.extend((row, *issue) for issue in _issues(row))
 
     lines.extend(["", f"## {issue_title}", ""])
@@ -190,6 +213,13 @@ def _markdown(ledger: dict, *, chinese: bool) -> str:
         lines.append(f"- **{_md(row['name'])}** · {check_id} · {localized_status[status]}{suffix}")
     if not highlights:
         lines.append(no_issues)
+
+    if ledger.get("demo"):
+        note = "此报告来自本地模拟服务。运行以下命令可重新生成。" if chinese else (
+            "This report uses local mock providers. Run the command below to reproduce it."
+        )
+        lines.extend(["", f"## {commands_title}", "", note, "", *_fenced_command(_demo_command(ledger))])
+        return "\n".join(lines) + "\n"
 
     lines.extend(["", f"## {commands_title}", "", command_help, "",
                   _version_note(ledger["inferdiff_version"], chinese=chinese)])
@@ -363,12 +393,19 @@ p { margin: 0; }
 .metadata { font-size: 16px; }
 .toolbar { margin: 36px 0 12px; display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
 .control { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
-.control:first-child { flex: 1 1 250px; }
-input, select, button { font: inherit; color: inherit; }
+.toolbar .control:first-child { flex: 1 1 250px; }
+input, select, button, textarea { font: inherit; color: inherit; }
 input, select { height: 42px; padding: 0 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; }
 input, select { max-width: 100%; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.table-actions, .filter-chips, .copy-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.table-actions { justify-content: space-between; margin-bottom: 12px; }
+.filter-chips button, .copy-tools button { min-height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 7px; }
+.filter-chips button { border-radius: 99px; }
+.filter-chips button[aria-pressed="true"], .copy-tools button { background: var(--panel); color: var(--accent); border-color: var(--accent); }
+#copy-status:not(:empty) { color: var(--muted); margin-bottom: 8px; }
+#markdown-text { display: block; margin-bottom: 12px; width: 100%; background: var(--panel); padding: 10px; }
 .table-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 12px; }
 table { width: 100%; min-width: 1050px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 13px 11px; white-space: nowrap; }
@@ -406,7 +443,7 @@ pre { background: #0d1422; border: 1px solid var(--line); padding: 12px; border-
 """
 
 
-_HTML_SCRIPT = """
+_HTML_SCRIPT = r"""
 const table = document.querySelector("#leaderboard");
 const body = table.tBodies[0];
 const results = Array.from(body.querySelectorAll(".result"), row => ({
@@ -419,9 +456,11 @@ const query = document.querySelector("#search");
 const grade = document.querySelector("#grade");
 const status = document.querySelector("#status");
 const sortButtons = Array.from(table.querySelectorAll("[data-sort]"));
+const filterButtons = Array.from(document.querySelectorAll("[data-filter]"));
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 let column = 0;
 let direction = 1;
+let filter = "all";
 
 function update() {
   const needle = query.value.trim().toLocaleLowerCase();
@@ -436,8 +475,10 @@ function update() {
   let shown = 0;
   for (const entry of ordered) {
     const row = entry.row;
+    const matchesFilter = filter === "all" || (filter === "honest" && row.dataset.grade === "A+")
+      || (filter === "breached" && row.dataset.breached === "true");
     const matchesStatus = !status.value || row.dataset.status.split(" ").includes(status.value);
-    const visible = (!grade.value || row.dataset.grade === grade.value) && matchesStatus
+    const visible = matchesFilter && (!grade.value || row.dataset.grade === grade.value) && matchesStatus
       && row.textContent.toLocaleLowerCase().includes(needle);
     row.hidden = !visible;
     entry.details.hidden = !visible || entry.button?.getAttribute("aria-expanded") !== "true";
@@ -464,9 +505,43 @@ for (const [index, button] of sortButtons.entries()) {
     update();
   });
 }
+for (const button of filterButtons) {
+  button.addEventListener("click", () => {
+    filter = button.dataset.filter;
+    for (const chip of filterButtons) chip.setAttribute("aria-pressed", String(chip === button));
+    update();
+  });
+}
 query.addEventListener("input", update);
 grade.addEventListener("change", update);
 status.addEventListener("change", update);
+
+const copyButton = document.querySelector("#copy-markdown");
+const copyLanguage = document.querySelector("#markdown-language");
+const copyStatus = document.querySelector("#copy-status");
+const copyText = document.querySelector("#markdown-text");
+copyButton.addEventListener("click", async () => {
+  const heading = copyLanguage.selectedOptions[0].dataset.heading;
+  const rows = Array.from(body.querySelectorAll(".result:not([hidden])"), row => row.dataset.markdown);
+  const markdown = [heading, copyLanguage.dataset.separator, ...rows, ""].join("\n");
+  try {
+    await navigator.clipboard.writeText(markdown);
+  } catch {
+    copyText.value = markdown;
+    copyText.hidden = false;
+    copyText.focus();
+    copyText.select();
+    try {
+      if (!document.execCommand("copy")) throw new Error("Clipboard write unavailable");
+    } catch {
+      copyStatus.textContent = "Markdown selected. Use your browser’s Copy command.";
+      return;
+    }
+    copyButton.focus();
+  }
+  copyText.hidden = true;
+  copyStatus.textContent = "Markdown table copied.";
+});
 """
 
 
@@ -495,6 +570,7 @@ def _html_row(row: dict) -> str:
     name, model, hostname = (escape(row[key]) for key in ("name", "model", "hostname"))
     p0_count = row["p0_breach_count"]
     p1_count = row["p1_warn_count"]
+    pass_rate = _pass_rate(row)
     cells = [
         _html_cell(rank, rank),
         _html_cell(f"<strong>{name}</strong><small>{model} · {hostname}</small>",
@@ -503,6 +579,7 @@ def _html_row(row: dict) -> str:
         _html_cell(p0_count, p0_count, classes="hot" if p0_count else ""),
         _html_cell(p1_count, p1_count, classes="warning" if p1_count else ""),
         _html_cell(row["pass_count"], row["pass_count"]),
+        _html_cell(_percent(pass_rate), pass_rate),
         _html_cell(row["skip_count"], row["skip_count"]),
         _html_cell(_milliseconds(row["median_ttft_ms"]), row["median_ttft_ms"]),
         _html_cell(_milliseconds(row["p95_total_ms"]), row["p95_total_ms"]),
@@ -518,8 +595,10 @@ def _html_row(row: dict) -> str:
         detail_items.append(f"<li><strong>{check_id}</strong> · {counts or STATUS_LABELS[kind]}{evidence}</li>")
     contents = f'<ul>{"".join(detail_items)}</ul>' if detail_items else ""
     return (
-        f'<tr class="result" data-grade="{escape(grade)}" data-status="{status}">{"".join(cells)}</tr>\n'
-        f'<tr class="detail-row" id="{detail_id}" hidden><td colspan="11">{contents}</td></tr>'
+        f'<tr class="result" data-grade="{escape(grade)}" data-status="{status}" '
+        f'data-breached="{"true" if breached else "false"}" '
+        f'data-markdown="{escape(_markdown_row(row))}">{"".join(cells)}</tr>\n'
+        f'<tr class="detail-row" id="{detail_id}" hidden><td colspan="{len(cells)}">{contents}</td></tr>'
     )
 
 
@@ -531,8 +610,8 @@ def _html(ledger: dict) -> str:
     )
     headings = (
         ("Rank", "number"), ("Engine / relay", "text"), ("Grade", "number"),
-        ("P0", "number"), ("P1", "number"), ("Pass", "number"), ("Skip", "number"),
-        ("Median TTFT (ms)", "number"), ("P95 total (ms)", "number"), ("Flake rate", "number"),
+        ("P0", "number"), ("P1", "number"), ("Pass", "number"), ("Pass Rate", "number"), ("Skip", "number"),
+        ("Effective TTFT (ms)", "number"), ("P95 total (ms)", "number"), ("Flake rate", "number"),
     )
     headers = []
     for index, (label, kind) in enumerate(headings):
@@ -546,7 +625,12 @@ def _html(ledger: dict) -> str:
         for row in rows if row.get("doctor_command")
     )
     command_section = ""
-    if commands:
+    if ledger.get("demo"):
+        command_section = (
+            '<section class="run-commands"><h2>Run the local demo again</h2>'
+            f'<pre><code>{escape(_demo_command(ledger))}</code></pre></section>'
+        )
+    elif commands:
         version_note = _version_note(ledger["inferdiff_version"], chinese=False, html=True)
         command_section = (
             '<section class="run-commands"><h2>Reproduce with inferdiff</h2>'
@@ -578,6 +662,24 @@ def _html(ledger: dict) -> str:
       </select>
     </label>
   </div>
+  <div class="table-actions">
+    <div class="filter-chips" role="group" aria-label="Quick filters">
+      <button type="button" data-filter="all" aria-pressed="true">All</button>
+      <button type="button" data-filter="honest" aria-pressed="false">Honest A+</button>
+      <button type="button" data-filter="breached" aria-pressed="false" title="P0 breaches or P1 warnings">Breached</button>
+    </div>
+    <div class="copy-tools">
+      <label class="control">Markdown language
+        <select id="markdown-language" data-separator="{escape(_MD_SEPARATOR)}">
+          <option value="en" data-heading="{escape(_MD_HEADER_EN)}">English</option>
+          <option value="zh" data-heading="{escape(_MD_HEADER_ZH)}" lang="zh">中文</option>
+        </select>
+      </label>
+      <button type="button" id="copy-markdown">Copy Markdown Table</button>
+    </div>
+  </div>
+  <p id="copy-status" role="status"></p>
+  <textarea id="markdown-text" aria-label="Markdown table" rows="5" readonly hidden></textarea>
   <div class="table-scroll" role="region" aria-label="Benchmark results" tabindex="0">
     <table id="leaderboard" aria-label="Ranked targets" aria-describedby="ranking">
       <thead><tr>{"".join(headers)}<th scope="col">Check details</th></tr></thead>
@@ -586,7 +688,7 @@ def _html(ledger: dict) -> str:
     <p id="empty"{empty}>No matching targets.</p>
   </div>
   <p class="caption"><span id="count" role="status">{len(rows)} targets</span> ·
-    <span id="ranking">Default rank uses P0 breaches, honesty grade, P1 warnings, and median TTFT.</span></p>
+    <span id="ranking">Default rank uses P0 breaches, honesty grade, P1 warnings, and median effective TTFT.</span></p>
   {command_section}
 </main>
 <script>{_HTML_SCRIPT}</script>
